@@ -1,0 +1,965 @@
+---
+title: "Livestock Manure & Nutrient Generation in the Grand River Watershed (2021)"
+subtitle: "Spatial Analysis of 30-m Gridded Data (Mukherjee et al., 2026)"
+author: "Alex Chik."
+date: today
+format:
+  html:
+    toc: true
+    code-fold: true
+    theme: cosmo
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+Testing Git
+
+## 1. Setup & Libraries
+
+Load the required spatial and visualization packages.
+
+```{r}
+#| label: setup
+
+require(terra)
+require(sf)
+require(ggplot2)
+require(dplyr)
+require(tidyr)
+require(viridis)
+require(knitr)
+
+setwd("C:/Users/ChikAle/QGIS")
+
+```
+
+## 2. Extract & Crop NetCDF Data to GRCA Boundary
+
+This chunk extracts the `total_manure`, `total_manure_N`, and `total_manure_P` variables from `Ontario_30m_Dataset.nc`, assigns the manuscript's **NAD83 / Conus Albers (`EPSG:5070`)** coordinate reference system, and clips the province-wide grid to the Grand River Conservation Authority (GRCA) watershed boundary.
+
+*(Note: `cache: true` is enabled so Quarto saves the cropped watershed data after the first run, making subsequent renders much faster.)*
+
+```{r}
+#| label: load-and-crop
+#| cache: true
+
+# 1. Load specific 'total_manure' subdatasets from the NetCDF
+nc_file <- "Ontario_30m_Dataset.nc"
+
+manure_stack <- c(
+  rast(nc_file, subds = "total_manure"),
+  rast(nc_file, subds = "total_manure_N"),
+  rast(nc_file, subds = "total_manure_P")
+)
+
+food_stack <- c(
+  rast(nc_file, subds = "food_waste"),
+  rast(nc_file, subds = "food_waste_N"),
+  rast(nc_file, subds = "food_waste_P")
+)
+
+#names(sds(nc_file)) <- this checks what are the dataset names from within the .nc file
+
+names(manure_stack) <- c("total_manure", "total_manure_N", "total_manure_P")
+names(food_stack) <- c("total_food", "total_food_N", "total_food_P")
+
+# Explicitly set CRS defined in Table 5 of Mukherjee et al. (2026)
+crs(manure_stack) <- "EPSG:5070"
+crs(food_stack) <- "EPSG:5070"
+
+# 2. Load GRCA Watershed Boundary & reproject to EPSG:5070
+# Update filename if your unzipped GRCA shapefile differs
+grca_sf   <- st_read("Watershed_Boundary_Jurisdiction.shp", quiet = TRUE)
+grca_5070 <- st_transform(grca_sf, crs = "EPSG:5070")
+grca_vect <- vect(grca_5070)
+
+subwat_sf    <- st_read("Subcatchment_Basins.shp", quiet = TRUE)
+subwat_5070  <- st_transform(subwat_sf, crs = "EPSG:5070")
+
+# Auto-detect the subwatershed name column (usually SUBWAT_NAM or NAME)
+subwat_5070 <- subwat_5070 |> rename(Subwatershed = MAJOR_BASI)
+subwat_vect <- vect(subwat_5070)
+
+# Load GRCA Watercourses, reproject to EPSG:5070, and clip to watershed
+watercourse_sf   <- st_read("Watercourse.shp", quiet = TRUE)
+watercourse_5070 <- st_crop(st_transform(watercourse_sf, crs = "EPSG:5070"), grca_5070)
+watercourse_major <- watercourse_5070[!is.na(watercourse_5070$STRAHLER) & watercourse_5070$STRAHLER >= 5, ]
+
+# 3. Crop to bounding box & mask to exact watershed polygon
+grca_manure_stack <- crop(manure_stack, grca_vect) |> 
+                     mask(grca_vect)
+
+grca_food_stack <- crop(food_stack, grca_vect) |> 
+  mask(grca_vect)
+
+# Export clipped GeoTIFF for quick viewing in QGIS if needed
+writeRaster(grca_manure_stack, "GRCA_Total_Manure_2021.tif", overwrite = TRUE)
+writeRaster(grca_food_stack, "GRCA_Total_Food_2021.tif", overwrite = TRUE)
+
+# 4. Store each parameter in individual dataframes
+df_total_manure   <- as.data.frame(grca_manure_stack[["total_manure"]], xy = TRUE, na.rm = TRUE)
+df_total_manure_N <- as.data.frame(grca_manure_stack[["total_manure_N"]], xy = TRUE, na.rm = TRUE)
+df_total_manure_P <- as.data.frame(grca_manure_stack[["total_manure_P"]], xy = TRUE, na.rm = TRUE)
+
+df_total_food   <- as.data.frame(grca_food_stack[["total_food"]], xy = TRUE, na.rm = TRUE)
+df_total_food_N <- as.data.frame(grca_food_stack[["total_food_N"]], xy = TRUE, na.rm = TRUE)
+df_total_food_P <- as.data.frame(grca_food_stack[["total_food_P"]], xy = TRUE, na.rm = TRUE)
+
+```
+
+## 3. Whole-Watershed Summary Statistics
+
+Each grid cell measures $30\text{ m} \times 30\text{ m}$ ($0.09\text{ ha}$). Multiplying the cell intensity ($\text{kg/ha/yr}$) by $0.09$ gives total annual mass per pixel, allowing us to sum total production across the entire Grand River watershed.
+
+```{r}
+#| label: summary-table
+
+calc_stats <- function(df, col_name, label) {
+  active_cells <- df |> filter(.data[[col_name]] > 0)
+  
+  tibble(
+    Parameter = label,
+    `Active Cells (30m)` = nrow(active_cells),
+    `Median Intensity (kg/ha/yr)` = round(median(active_cells[[col_name]]), 1),
+    `Max Intensity (kg/ha/yr)` = round(max(active_cells[[col_name]]), 1),
+    `Total Watershed Mass (tonnes/yr)` = round(sum(active_cells[[col_name]] * 0.09) / 1000, 0)
+  )
+}
+
+summary_df <- bind_rows(
+  calc_stats(df_total_manure, "total_manure", "Total Manure (Wet Weight)"),
+  calc_stats(df_total_manure_N, "total_manure_N", "Manure Nitrogen (N)"),
+  calc_stats(df_total_manure_P, "total_manure_P", "Manure Phosphorus (P)"),
+  calc_stats(df_total_food, "total_food", "Total Food Waste (Wet Weight)"),
+  calc_stats(df_total_food_N, "total_food_N", "Food Waste Nitrogen (N)"),
+  calc_stats(df_total_food_P, "total_food_P", "Food Waste Phosphorus (P)"))
+
+kable(summary_df, format.args = list(big.mark = ","))
+```
+
+## 4. Subwatershed Zonal Analysis
+
+Using `terra::extract()`, we aggregate all 30-m grid cells falling inside each GRCA subwatershed polygon (e.g., Conestogo, Nith, Upper Grand, Speed, Eramosa) to compare total annual mass (tonnes/yr) and area-normalized loading ($\text{kg/ha/yr}$ across the entire subwatershed).
+
+```{r}
+#| label: subwatershed-stats
+#| cache: true
+
+# Extract sum of cell intensities (kg/ha/yr) within each subwatershed polygon
+zonal_sums <- terra::extract(c(grca_manure_stack, grca_food_stack), subwat_vect, fun = sum, na.rm = TRUE)
+
+# Calculate subwatershed area in hectares
+subwat_5070$Area_ha <- as.numeric(st_area(subwat_5070)) / 10000
+
+# Join extracted totals back to the subwatershed spatial object
+# Note: (sum of kg/ha/yr) * 0.09 ha/cell / 1000 kg/tonne = Total Tonnes/yr
+subwat_results <- subwat_5070 |>
+  bind_cols(zonal_sums |> select(-ID)) |>
+  group_by(Subwatershed) |>
+  summarise(
+    Area_ha          = sum(Area_ha, na.rm = TRUE),
+    Manure_tonnes    = sum(total_manure * 0.09, na.rm = TRUE) / 1000,
+    Manure_N_tonnes  = sum(total_manure_N * 0.09, na.rm = TRUE) / 1000,
+    Manure_P_tonnes  = sum(total_manure_P * 0.09, na.rm = TRUE) / 1000,
+    Food_tonnes    = sum(total_food * 0.09, na.rm = TRUE) / 1000,
+    Food_N_tonnes  = sum(total_food_N * 0.09, na.rm = TRUE) / 1000,
+    Food_P_tonnes  = sum(total_food_P * 0.09, na.rm = TRUE) / 1000,
+    .groups = "drop"
+  ) |>
+  mutate(
+    # Average loading across the entire subwatershed area (kg/ha/yr)
+    Mean_Manure_kgha = (Manure_tonnes * 1000) / Area_ha,
+    Mean_N_kgha      = (Manure_N_tonnes * 1000) / Area_ha,
+    Mean_P_kgha      = (Manure_P_tonnes * 1000) / Area_ha,
+    Mean_Food_kgha = (Food_tonnes * 1000) / Area_ha,
+    Mean_Food_N_kgha      = (Food_N_tonnes * 1000) / Area_ha,
+    Mean_Food_P_kgha      = (Food_P_tonnes * 1000) / Area_ha
+  ) |>
+  arrange(desc(Manure_tonnes), desc(Food_tonnes))
+
+# Store non-spatial dataframe for easy downstream analysis
+df_subwatersheds <- st_drop_geometry(subwat_results)
+
+# Display formatted table
+df_subwatersheds |>
+  select(
+    Subwatershed,
+    `Area (ha)` = Area_ha,
+    `Total Manure (t/yr)` = Manure_tonnes,
+    `Total Manure N (t/yr)` = Manure_N_tonnes,
+    `Total Manure P (t/yr)` = Manure_P_tonnes,
+    `Total Food (t/yr)` = Food_tonnes,
+    `Total Food N (t/yr)` = Food_N_tonnes,
+    `Total Food P (t/yr)` = Food_P_tonnes,
+    `Subwatershed Avg Manure N (kg/ha/yr)` = Mean_N_kgha,
+    `Subwatershed Avg Manure P (kg/ha/yr)` = Mean_P_kgha,
+    `Subwatershed Avg Food N (kg/ha/yr)` = Mean_Food_N_kgha,
+    `Subwatershed Avg Food P (kg/ha/yr)` = Mean_Food_P_kgha
+  ) |>
+  mutate(across(where(is.numeric), ~ round(.x, 1))) |>
+  kable(format.args = list(big.mark = ","))
+```
+
+### Subwatershed Ranking Chart
+
+```{r}
+#| label: subwatershed-bar
+#| fig-width: 8
+#| fig-height: 6
+
+# ggplot(df_subwatersheds, aes(x = reorder(Subwatershed, Manure_tonnes), y = Manure_tonnes)) +
+#   geom_col(fill = "#2b5c8f") +
+#   coord_flip() +
+#   scale_y_continuous(labels = scales::comma) +
+#   labs(
+#     title = "Total Annual Livestock Manure by GRCA Subwatershed (2021)",
+#     subtitle = "Aggregated from 30-m gridded dataset (Mukherjee et al., 2026)",
+#     x = NULL,
+#     y = "Total Manure Generated (tonnes / yr)"
+#   ) +
+#   theme_minimal() +
+#   theme(plot.title = element_text(face = "bold"))
+
+df_subwatersheds |>
+  st_drop_geometry() |>
+  # Keep original order by combined total (or change to Manure_tonnes if preferred)
+  mutate(Subwatershed = reorder(Subwatershed, Manure_tonnes + Food_tonnes)) |>
+  pivot_longer(
+    cols = c(Manure_tonnes, Food_tonnes),
+    names_to = "Source",
+    values_to = "Tonnes"
+  ) |>
+  mutate(
+    Source = recode(
+      Source,
+      "Manure_tonnes" = "Livestock Manure",
+      "Food_tonnes"   = "Food Waste"
+    )
+  ) |>
+  ggplot(aes(x = Subwatershed, y = Tonnes, fill = Source)) +
+  geom_col() +
+  coord_flip() +
+  scale_y_continuous(labels = scales::comma) +
+  scale_fill_manual(
+    values = c(
+      "Livestock Manure" = "#2b5c8f",
+      "Food Waste"       = "#e07a5f"
+    )
+  ) +
+  labs(
+    title = "Total Annual Livestock Manure & Food Waste Generation \n by GRCA Subwatershed (2021)",
+    subtitle = "Aggregated from 30-m gridded dataset (Mukherjee et al., 2026)",
+    x = NULL,
+    y = "Total Organic Waste Generated (tonnes / yr)",
+    fill = NULL
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "top"
+  )
+```
+
+\
+
+## 5. Spatial Maps: 30-m Grid vs. Subwatershed Loading
+
+### A. High-Resolution 30-m Barn Hotspots (with Subwatershed Borders)
+
+```{r}
+#| label: plot-grid-maps
+#| fig-width: 6
+#| fig-height: 7
+#| layout-ncol: 3
+#| fig-cap: 
+#|   - "Total Manure Mass (1-km aggregated grid)"
+#|   - "Manure Nitrogen (1-km aggregated grid)"
+#|   - "Manure Phosphorus (1-km aggregated grid)"
+#|   - "Total Food Waste Mass (1-km aggregated grid)"
+#|   - "Food Nitrogen (1-km aggregated grid)"
+#|   - "Food Phosphorus (1-km aggregated grid)"
+
+# Coarsen 30m grid by factor of 50 (to ~1 km cells usign factor 33) purely for clean visualization
+# Using 'mean' preserves the average kg/ha/yr intensity across each 1 km block
+plot_stack_coarse <- terra::aggregate(c(grca_manure_stack, grca_food_stack), fact = 33, fun = "mean", na.rm = TRUE)
+
+plot_watershed_manure_food <- function(rast_layer, plot_title, legend_label) {
+  # Convert coarse raster to dataframe (keeping NAs preserves regular grid spacing)
+  df_coarse <- as.data.frame(rast_layer, xy = TRUE, na.rm = FALSE)
+  names(df_coarse)[3] <- "val"
+  
+  # Turn 0s into NA so empty land shows clean white background instead of clutter
+  df_coarse <- df_coarse |> mutate(val = ifelse(val <= 0, NA, val))
+  
+  ggplot() +
+    geom_raster(data = df_coarse, aes(x = x, y = y, fill = val)) +
+    geom_sf(data = watercourse_major, color = "#2b8cbe", linewidth = 0.25, alpha = 0.8) +
+    geom_sf(data = subwat_5070, fill = NA, color = "grey45", linewidth = 0.25) +
+    geom_sf(data = grca_5070, fill = NA, color = "black", linewidth = 0.6) +
+    scale_fill_viridis_c(
+      option = "inferno",
+      direction = -1,
+      trans = "log10",
+      limits = c(0.01, 100), 
+      oob = scales::squish,
+      na.value = "transparent",
+      name = legend_label,
+      labels = scales::comma
+    ) +
+    labs(title = plot_title, x = NULL, y = NULL) +
+    theme_minimal() +
+    theme(
+      panel.grid = element_blank(),
+      axis.text = element_blank(),
+      plot.title = element_text(face = "bold", size = 12),
+      legend.position = "bottom",
+      legend.key.width = unit(1.2, "cm")
+    )
+}
+
+plot_watershed_manure_food(plot_stack_coarse[["total_manure"]], "Total Manure", "kg/ha/yr")
+plot_watershed_manure_food(plot_stack_coarse[["total_manure_N"]], "Manure Nitrogen (N)", "kg-N/ha/yr")
+plot_watershed_manure_food(plot_stack_coarse[["total_manure_P"]], "Manure Phosphorus (P)", "kg-P/ha/yr")
+plot_watershed_manure_food(plot_stack_coarse[["total_food"]], "Total Food Waste", "kg/ha/yr")
+plot_watershed_manure_food(plot_stack_coarse[["total_food_N"]], "Food Nitrogen (N)", "kg-N/ha/yr")
+plot_watershed_manure_food(plot_stack_coarse[["total_food_P"]], "Food Phosphorus (P)", "kg-P/ha/yr")
+```
+
+### B. Subwatershed Choropleth Maps (Area-Normalized Generated Loads at Source)
+
+```{r}
+#| label: plot-choropleth-maps
+#| fig-width: 6
+#| fig-height: 7
+#| layout-ncol: 3
+#| fig-cap: 
+#|   - "Subwatershed Mean Manure (kg/ha/yr)"
+#|   - "Subwatershed Mean Manure Nitrogen (kg-N/ha/yr)"
+#|   - "Subwatershed Mean Manure Phosphorus (kg-P/ha/yr)"
+#|   - "Subwatershed Mean Food waste (kg/ha/yr)"
+#|   - "Subwatershed Mean Food Nitrogen (kg-N/ha/yr)"
+#|   - "Subwatershed Mean Food Phosphorus (kg-P/ha/yr)"
+
+plot_subwat_choropleth <- function(sf_data, col_name, plot_title, legend_label) {
+  ggplot(sf_data) +
+    geom_sf(aes(fill = .data[[col_name]]), color = "white", linewidth = 0.3) +
+    geom_sf(data = watercourse_major, color = "#2b8cbe", linewidth = 0.25, alpha = 0.8) +
+    geom_sf(data = grca_5070, fill = NA, color = "black", linewidth = 0.6) +
+    scale_fill_viridis_c(
+      option = "inferno",
+      direction = -1,
+      # limits = c(0.01, 100), 
+      # oob = scales::squish,
+      name = legend_label,
+      labels = scales::comma
+    ) +
+    labs(title = plot_title, x = NULL, y = NULL) +
+    theme_minimal() +
+    theme(
+      panel.grid = element_blank(),
+      axis.text = element_blank(),
+      plot.title = element_text(face = "bold", size = 12),
+      legend.position = "bottom",
+      legend.key.width = unit(1.2, "cm")
+    )
+}
+
+plot_subwat_choropleth(subwat_results, "Mean_Manure_kgha", "Generated Manure Supply", "kg/ha/yr")
+plot_subwat_choropleth(subwat_results, "Mean_N_kgha", "Generated Manure Nitrogen Supply", "kg-N/ha/yr")
+plot_subwat_choropleth(subwat_results, "Mean_P_kgha", "Generated Manure Phosphorus Supply", "kg-P/ha/yr")
+plot_subwat_choropleth(subwat_results, "Mean_Food_kgha", "Generated Food Waste ", "kg/ha/yr")
+plot_subwat_choropleth(subwat_results, "Mean_Food_N_kgha", "Generated Food Waste Nitrogen Supply", "kg-N/ha/yr")
+plot_subwat_choropleth(subwat_results, "Mean_Food_P_kgha", "Generated Food Waste Phosphorus Supply", "kg-P/ha/yr")
+```
+
+## 6. Agronomic Crop Demand (2019–2023 Rotation Average)
+
+To create a stationary, rotation-averaged spatial demand surface centered on the 2021 supply dataset, we pull the 30-m **AAFC Annual Crop Inventory** for 2019–2023. Each year is reclassified using representative Grand River yields and OMAFA Publication 811 nutrient removal rates (with $\text{P}_2\text{O}_5$ converted to elemental $\text{P}$ via $\times 0.4364$, and legumes assigned $0\text{ kg/ha/yr}$ external N demand). All non-agricultural land covers (forests, urban areas, wetlands, and water) are set to $0$.
+
+```{r}
+#| label: download-and-crop-aci
+#| cache: true
+
+# Create local directory to store downloaded AAFC zip/tif files
+dir.create("aci_data", showWarnings = FALSE)
+options(timeout = 600) # Increase timeout for ~130 MB provincial GeoTIFFs
+
+years <- 2019:2023
+base_url <- "https://agriculture.canada.ca/atlas/data_donnees/annualCropInventory/data_donnees/tif"
+tif_paths <- character(length(years))
+
+# 1. Fetch exact Ontario zip filename from each year's index & unzip
+for (i in seq_along(years)) {
+  yr <- years[i]
+  yr_url <- sprintf("%s/%d/", base_url, yr)
+  
+  # Read directory HTML to find exact 'aci_<yr>_on*.zip' filename (handles _v3, _v4, etc.)
+  page_lines <- readLines(yr_url, warn = FALSE)
+  zip_match <- regmatches(page_lines, regexpr(sprintf("aci_%d_on[^\"']*\\.zip", yr), page_lines))
+  zip_name <- unique(zip_match)[1]
+  
+  local_zip <- file.path("aci_data", zip_name)
+  if (!file.exists(local_zip)) {
+    download.file(paste0(yr_url, zip_name), destfile = local_zip, mode = "wb")
+}
+  
+# Unzip if the .tif isn't extracted yet
+  unzipped_files <- unzip(local_zip, list = TRUE)[["Name"]]
+  tif_inside <- grep("\\.tif$", unzipped_files, value = TRUE)[1]
+  local_tif <- file.path("aci_data", tif_inside)
+  
+  if (!file.exists(local_tif)) {
+    unzip(local_zip, files = tif_inside, exdir = "aci_data")
+  }
+  tif_paths[i] <- local_tif
+}
+
+# 2. Crop & align each year individually to match grca_manure_stack (EPSG:5070)
+aligned_list <- vector("list", length(tif_paths))
+
+for (i in seq_along(tif_paths)) {
+  r_yr <- rast(tif_paths[i])
+  grca_native <- project(vect(grca_5070), crs(r_yr))
+  
+  aligned_list[[i]] <- crop(r_yr, grca_native) |>
+    project(grca_manure_stack, method = "near") |>
+    mask(vect(grca_5070))
+}
+
+coltab(aci_grca_stack) <- NULL
+aci_grca_stack <- rast(aligned_list)
+names(aci_grca_stack) <- paste0("ACI_", years)
+
+# Save the aligned 5-year GRCA crop stack for reproducibility
+writeRaster(aci_grca_stack, "GRCA_ACI_2019_2023_Stack.tif", overwrite = TRUE)
+
+# 3. Reclassify Crop Codes -> Annual N Demand & Elemental P Removal (kg/ha/yr)
+# Note: 'others = 0' assigns 0 demand to forest, urban, wetlands, and water
+crop_lookup <- tribble(
+  ~code, ~crop_name,       ~N_demand_kgha, ~P_removal_kgha,
+  147,   "Corn",           165,            31.0,
+  158,   "Soybeans",         0,            21.5,
+  140,   "Winter Wheat",   115,            24.5,
+  133,   "Barley",          85,            18.0,
+  136,   "Oats",            75,            16.5,
+  122,   "Pasture/Forage",  60,            22.0,
+  145,   "Winter Wheat",   115,            24.5, # Spring/mixed wheat fallback
+  167,   "Dry Beans",        0,            14.0,
+  174,   "Lentils/Peas",     0,            14.0,
+  195,   "Buckwheat",       50,            12.0
+)
+
+rcl_N <- as.matrix(crop_lookup[, c("code", "N_demand_kgha")])
+rcl_P <- as.matrix(crop_lookup[, c("code", "P_removal_kgha")])
+
+N_demand_5yr <- classify(aci_grca_stack, rcl = rcl_N, others = 0)
+P_demand_5yr <- classify(aci_grca_stack, rcl = rcl_P, others = 0)
+
+# 4. Compute pixel-wise 5-year stationary mean demand (kg/ha/yr)
+stationary_demand <- c(
+  mean(N_demand_5yr, na.rm = TRUE),
+  mean(P_demand_5yr, na.rm = TRUE)
+)
+names(stationary_demand) <- c("crop_N_demand", "crop_P_demand")
+
+# Ensure non-cropland/outside mask stays cleanly zeroed inside watershed
+stationary_demand <- mask(stationary_demand, vect(grca_5070))
+writeRaster(stationary_demand, "GRCA_Stationary_Crop_Demand.tif", overwrite = TRUE)
+```
+
+## 7. Watershed Mass Balance: Combined Organic Supply vs. Crop Demand
+
+Here we extract the 2021 food waste nutrient layers (`food_waste_N` and `food_waste_P`) from `Ontario_30m_Dataset.nc`, add them to our `total_manure` nutrient layers to get **Total Organic Supply**, and subtract **Stationary Crop Demand**:
+
+$$\text{Net Balance} = (\text{Manure}_{N,P} + \text{Food Waste}_{N,P}) - \text{Crop Demand}_{N,P}$$
+
+- **Positive values (`> 0`, Surplus):** Combined manure and food waste exceed local crop removal capacity, leaving zero agronomic room for municipal biosolids or synthetic fertilizer without over-application.
+- **Negative values (`< 0`, Deficit):** Remaining assimilative capacity theoretically available to absorb synthetic fertilizers, municipal biosolids, or hauled digestate.
+
+```{r}
+#| label: net-mass-balance
+#| cache: true
+
+# 1.  Replace NAs inside the watershed with 0 so raster addition works across all cells
+manure_N_clean <- subst(grca_manure_stack[["total_manure_N"]], NA, 0) |> mask(vect(grca_5070))
+manure_P_clean <- subst(grca_manure_stack[["total_manure_P"]], NA, 0) |> mask(vect(grca_5070))
+fw_N_clean     <- subst(grca_food_stack[["total_food_N"]], NA, 0) |> mask(vect(grca_5070))
+fw_P_clean     <- subst(grca_food_stack[["total_food_P"]], NA, 0) |> mask(vect(grca_5070))
+
+# 2. Combined Organic Supply (Manure + Food Waste) & Net Balance (Supply - Demand)
+total_org_N <- manure_N_clean + fw_N_clean
+total_org_P <- manure_P_clean + fw_P_clean
+
+net_balance_stack <- c(
+  total_org_N,
+  total_org_P,
+  stationary_demand[["crop_N_demand"]],
+  stationary_demand[["crop_P_demand"]],
+  total_org_N - stationary_demand[["crop_N_demand"]],
+  total_org_P - stationary_demand[["crop_P_demand"]]
+)
+names(net_balance_stack) <- c(
+  "org_supply_N", "org_supply_P",
+  "crop_demand_N", "crop_demand_P",
+  "net_balance_N", "net_balance_P"
+)
+
+# 3. Aggregate Mass Balance by GRCA Major Subwatershed (rolling up sub-catchment polygons)
+balance_sums <- terra::extract(net_balance_stack, vect(subwat_5070), fun = sum, na.rm = TRUE)
+
+df_balance_subwat <- subwat_5070 |>
+  mutate(Area_ha = as.numeric(st_area(geometry)) / 10000) |>
+  bind_cols(balance_sums |> select(-ID)) |>
+  # Dissolve & sum all sub-polygons sharing the same Major Subwatershed name
+  group_by(Subwatershed) |>
+  summarise(
+    Area_ha       = sum(Area_ha, na.rm = TRUE),
+    org_supply_N  = sum(org_supply_N, na.rm = TRUE),
+    crop_demand_N = sum(crop_demand_N, na.rm = TRUE),
+    net_balance_N = sum(net_balance_N, na.rm = TRUE),
+    org_supply_P  = sum(org_supply_P, na.rm = TRUE),
+    crop_demand_P = sum(crop_demand_P, na.rm = TRUE),
+    net_balance_P = sum(net_balance_P, na.rm = TRUE),
+    geometry      = st_union(st_make_valid(geometry)),
+    .groups       = "drop"
+  ) |>
+  mutate(
+    # Convert sum of kg/ha/yr * 0.09 ha/cell / 1000 -> Tonnes/yr
+    Supply_N_t       = (org_supply_N * 0.09) / 1000,
+    Demand_N_t       = (crop_demand_N * 0.09) / 1000,
+    Net_N_t          = (net_balance_N * 0.09) / 1000,
+    Supply_P_t       = (org_supply_P * 0.09) / 1000,
+    Demand_P_t       = (crop_demand_P * 0.09) / 1000,
+    Net_P_t          = (net_balance_P * 0.09) / 1000,
+    # Area-normalized net balance (kg/ha/yr across total subwatershed area)
+    Net_N_kgha       = (Net_N_t * 1000) / Area_ha,
+    Net_P_kgha       = (Net_P_t * 1000) / Area_ha,
+    # Percent of crop P demand already satisfied by Manure + Food Waste
+    Pct_P_Demand_Met = (Supply_P_t / Demand_P_t) * 100
+  ) |>
+  arrange(desc(Net_P_t))
+
+# Summary Table
+df_balance_subwat |>
+  st_drop_geometry() |>
+  select(
+    Subwatershed,
+    `Organic N Supply (t/yr)` = Supply_N_t,
+    `Crop N Demand (t/yr)` = Demand_N_t,
+    `Net N Balance (t/yr)` = Net_N_t,
+    `Organic P Supply (t/yr)` = Supply_P_t,
+    `Crop P Demand (t/yr)` = Demand_P_t,
+    `Net P Balance (t/yr)` = Net_P_t,
+    `% Crop P Met` = Pct_P_Demand_Met
+  ) |>
+  mutate(across(where(is.numeric), ~ round(.x, 1))) |>
+  kable(format.args = list(big.mark = ","))
+```
+
+### A. Subwatershed Net Balance Choropleth Maps
+
+```{r}
+#| label: plot-balance-maps
+#| fig-width: 7
+#| fig-height: 7
+#| layout-ncol: 2
+#| fig-cap: 
+#|   - "Net Nitrogen Balance: Organic Supply minus Crop Demand (kg-N/ha/yr)"
+#|   - "Net Phosphorus Balance: Organic Supply minus Crop Demand (kg-P/ha/yr)"
+
+plot_diverging_balance <- function(sf_data, col_name, plot_title, legend_label) {
+  max_abs <- max(abs(sf_data[[col_name]]), na.rm = TRUE)
+  
+  ggplot(sf_data) +
+    geom_sf(aes(fill = .data[[col_name]]), color = "white", linewidth = 0.3) +
+    geom_sf(data = watercourse_major, color = "#2b8cbe", linewidth = 0.25, alpha = 0.7) +
+    geom_sf(data = grca_5070, fill = NA, color = "black", linewidth = 0.6) +
+    # Diverging palette centered at 0: Blue = Deficit (Capacity), Red = Surplus (Saturated)
+    scale_fill_distiller(
+      palette = "RdBu",
+      direction = -1,
+      limits = c(-max_abs, max_abs),
+      name = legend_label,
+      labels = scales::comma
+    ) +
+    labs(
+      title = plot_title,
+      subtitle = "Red = Net Surplus (Saturated) | Blue = Net Deficit (Remaining Capacity)",
+      x = NULL, y = NULL
+    ) +
+    theme_minimal() +
+    theme(
+      panel.grid = element_blank(),
+      axis.text = element_blank(),
+      plot.title = element_text(face = "bold", size = 12),
+      plot.subtitle = element_text(size = 9, color = "grey30"),
+      legend.position = "bottom",
+      legend.key.width = unit(1.4, "cm")
+    )
+}
+
+plot_diverging_balance(df_balance_subwat, "Net_N_kgha", "Net Nitrogen (N) Balance", "kg-N/ha/yr")
+plot_diverging_balance(df_balance_subwat, "Net_P_kgha", "Net Phosphorus (P) Balance", "kg-P/ha/yr")
+```
+### B. Mirrored Supply vs. Crop-Breakdown Demand Chart
+
+```{r}
+# 1. Calculate 5-year average area (ha) of each crop per Major Subwatershed
+# Tabulate crop codes inside each subwatershed polygon for all 5 years (2019-2023)
+crop_area_list <- vector("list", nlyr(aci_grca_stack))
+
+for (yr_idx in seq_len(nlyr(aci_grca_stack))) {
+  ext_yr <- terra::extract(aci_grca_stack[[yr_idx]], vect(subwat_5070))
+  names(ext_yr)[2] <- "code"
+  ext_yr$Subwatershed <- subwat_5070$Subwatershed[ext_yr$ID]
+  
+  crop_area_list[[yr_idx]] <- ext_yr |>
+    filter(!is.na(code)) |>
+    group_by(Subwatershed, code) |>
+    summarise(pixels = n(), .groups = "drop")
+}
+
+# Average pixel counts across the 5 years -> convert to hectares (* 0.09 ha/pixel)
+avg_crop_areas <- bind_rows(crop_area_list) |>
+  group_by(Subwatershed, code) |>
+  summarise(avg_ha = (sum(pixels) / nlyr(aci_grca_stack)) * 0.09, .groups = "drop") |>
+  inner_join(crop_lookup, by = "code") |>
+  # Group minor grains/pulses cleanly for legend readability
+  mutate(
+    Crop_Group = case_when(
+      crop_name %in% c("Corn", "Soybeans", "Winter Wheat", "Pasture/Forage") ~ crop_name,
+      TRUE ~ "Other Crops (Barley/Oats/Pulses)"
+    )
+  ) |>
+  group_by(Subwatershed, Crop_Group) |>
+  summarise(
+    Demand_N_t = sum(avg_ha * N_demand_kgha, na.rm = TRUE) / 1000,
+    Demand_P_t = sum(avg_ha * P_removal_kgha, na.rm = TRUE) / 1000,
+    .groups = "drop"
+  )
+
+# 2. Extract separate Manure vs. Food Waste N & P supply per Major Subwatershed
+supply_components <- c(manure_N_clean, fw_N_clean, manure_P_clean, fw_P_clean)
+names(supply_components) <- c("manure_N", "fw_N", "manure_P", "fw_P")
+
+sup_ext <- terra::extract(supply_components, vect(subwat_5070), fun = sum, na.rm = TRUE)
+
+df_supply_long <- subwat_5070 |>
+  st_drop_geometry() |>
+  bind_cols(sup_ext |> select(-ID)) |>
+  group_by(Subwatershed) |>
+  summarise(
+    `Livestock Manure_N` = sum(manure_N * 0.09, na.rm = TRUE) / 1000,
+    `Food Waste_N`       = sum(fw_N * 0.09, na.rm = TRUE) / 1000,
+    `Livestock Manure_P` = sum(manure_P * 0.09, na.rm = TRUE) / 1000,
+    `Food Waste_P`       = sum(fw_P * 0.09, na.rm = TRUE) / 1000,
+    .groups = "drop"
+  ) |>
+  pivot_longer(-Subwatershed, names_to = c("Category", "Nutrient"), names_sep = "_", values_to = "Tonnes") |>
+  mutate(
+    Side = "Supply (Available)",
+    # Negative values plot Supply extending to the LEFT of 0
+    Plot_Val = -Tonnes
+  )
+
+# 3. Format Crop Demand for the RIGHT side of 0 (positive values)
+df_demand_long <- avg_crop_areas |>
+  pivot_longer(c(Demand_N_t, Demand_P_t), names_to = "Nutrient", values_to = "Tonnes") |>
+  mutate(
+    Nutrient = ifelse(Nutrient == "Demand_N_t", "N", "P"),
+    Category = Crop_Group,
+    Side = "Agronomic Demand",
+    Plot_Val = Tonnes
+  ) |>
+  select(Subwatershed, Category, Nutrient, Tonnes, Side, Plot_Val)
+
+# Combine & order subwatersheds by total N demand
+subwat_order <- df_demand_long |>
+  filter(Nutrient == "N") |>
+  group_by(Subwatershed) |>
+  summarise(tot = sum(Tonnes)) |>
+  arrange(tot) |>
+  pull(Subwatershed)
+
+plot_df <- bind_rows(df_supply_long, df_demand_long) |>
+  mutate(
+    Subwatershed = factor(Subwatershed, levels = subwat_order),
+    Nutrient_Label = ifelse(Nutrient == "N", "Nitrogen (N)", "Phosphorus (P)"),
+    Category = factor(Category, levels = c(
+      "Livestock Manure", "Food Waste",
+      "Corn", "Soybeans", "Winter Wheat", "Pasture/Forage", "Other Crops (Barley/Oats/Pulses)"
+    ))
+  )
+
+# 4. Plot Mirrored Diverging Stacked Bar Chart
+custom_colors <- c(
+  # Supply colors (Left side - cool slate & terracotta)
+  "Livestock Manure"               = "#2b5c8f",
+  "Food Waste"                     = "#e07a5f",
+  # Crop Demand colors (Right side - warm agronomic tones)
+  "Corn"                           = "#f2cc8f",
+  "Soybeans"                       = "#81b29a",
+  "Winter Wheat"                   = "#d4a373",
+  "Pasture/Forage"                 = "#588157",
+  "Other Crops (Barley/Oats/Pulses)" = "#adb5bd"
+)
+
+ggplot(plot_df, aes(x = Subwatershed, y = Plot_Val, fill = Category)) +
+  geom_col(width = 0.72) +
+  geom_hline(yintercept = 0, color = "black", linewidth = 0.6) +
+  coord_flip() +
+  facet_wrap(~ Nutrient_Label, scales = "free_x") +
+  # Show positive numbers on both sides of the 0 axis
+  scale_y_continuous(labels = function(x) scales::comma(abs(x))) +
+  scale_fill_manual(values = custom_colors, name = NULL) +
+  labs(
+    title = "Subwatershed Nutrient Balance: \n Organic Supply (Left) vs. Crop Demand (Right)",
+    subtitle = "Left = Available Manure + Food Waste (2021) | \n Right = Rotation-Averaged Crop Demand (2019–2023)",
+    x = NULL,
+    y = "Annual Nutrient Mass (tonnes / yr)"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title = element_text(face = "bold", size = 13),
+    strip.text = element_text(face = "bold", size = 12),
+    legend.position = "bottom",
+    panel.grid.minor = element_blank()
+  ) +
+  guides(fill = guide_legend(nrow = 2))
+
+```
+
+##8. Municipal Wastewater Treatment Plant Inventory (WSER)
+This section identifies wastewater treatment facilities located within the Grand River watershed using the federal Wastewater Systems Effluent Regulations (WSER) inventory. Facilities are spatially intersected with the GRCA watershed boundary and ranked by average annual flow to identify major municipal biosolids sources for subsequent nutrient circularity analyses.
+
+```{r}
+require(sf)
+require(janitor)
+require(readr)
+require(stringr)
+
+# Load WSER facility inventory
+facilities <- read_csv(
+  "Resaeu-Wser-identification.csv",
+  show_col_types = FALSE
+) |>
+  clean_names()
+
+# Standardize encoding
+facilities <- facilities |>
+  mutate(
+    across(
+      where(is.character),
+      ~ iconv(.x,
+              from = "",
+              to = "UTF-8",
+              sub = "")
+    )
+  )
+
+# Ontario facilities only
+ontario_facilities <- facilities |>
+  filter(
+    str_detect(
+      province_anglais_province_english,
+      "Ontario"
+    )
+  )
+
+#| label: wser-spatial
+
+# Inspect names first if needed:
+# names(ontario_facilities)
+
+wser_sf <- ontario_facilities |>
+  st_as_sf(
+    coords = c(
+      "longitude_longitude",
+      "latitude_latitude"
+    ),
+    crs = 4326,
+    remove = FALSE
+  )
+
+# Transform to watershed CRS
+wser_5070 <- st_transform(
+  wser_sf,
+  crs = 5070
+)
+
+# Facilities within GRCA
+grca_wwtp <- st_intersection(
+  wser_5070,
+  grca_5070
+)
+
+grca_wwtp <- grca_wwtp %>%
+  rename(
+    facility_id =
+      identification_de_linstallation_facility_identification
+  )
+
+#| label: wser-monitoring
+
+monitoring <- read_csv(
+  "Resaeu-Wser-surveillance-monitoring.csv",
+  show_col_types = FALSE
+) |>
+  clean_names()
+
+monitoring <- monitoring |>
+  rename(
+    facility_id = 1
+  )
+
+ontario_facilities <- ontario_facilities |>
+  rename(
+    facility_id = 1
+  )
+
+wser <- monitoring |>
+  left_join(
+    ontario_facilities,
+    by = "facility_id",
+    suffix = c(
+      "_mon",
+      "_fac"
+    )
+  )
+#| label: wser-flows
+
+facility_annual <- wser |>
+  mutate(
+    year = str_extract(
+      p_riode_de_d_claration_reporting_period,
+      "20\\d{2}"
+    ) |>
+      as.integer()
+  ) |>
+  group_by(
+    facility_id,
+    year
+  ) |>
+  summarise(
+    annual_volume_m3 =
+      sum(
+        volume_total_de_l_effluent_rejet_en_m_tre_cube_m3_pour_la_p_riode_de_calcul_de_la_moyenne_total_volume_of_effluent_deposited_in_cubic_metres_m3_for_averaging_period,
+        na.rm = TRUE
+      ),
+
+    mean_daily_flow_m3 =
+      mean(
+        volume_journalier_moyen_de_leffluent_m3_average_daily_effluent_volume_m3_mon,
+        na.rm = TRUE
+      ),
+
+    .groups = "drop"
+  )
+
+#| label: wser-summary
+
+facility_summary <- facility_annual |>
+  group_by(
+    facility_id
+  ) |>
+  summarise(
+    Mean_Daily_Flow_m3d =
+      mean(
+        mean_daily_flow_m3,
+        na.rm = TRUE
+      ),
+
+    Annual_Flow_m3 =
+      mean(
+        annual_volume_m3,
+        na.rm = TRUE
+      ),
+
+    .groups = "drop"
+  )
+
+facilities <- facilities %>%
+  rename(
+    facility_id = 1
+  )
+
+ontario_facilities <- facilities %>%
+  filter(
+    str_detect(
+      province_anglais_province_english,
+      "Ontario"
+    )
+  )
+grca_wwtp_summary <- grca_wwtp |>
+  left_join(
+    facility_summary,
+    by = "facility_id"
+  ) |>
+  st_drop_geometry() |>
+  arrange(
+    desc(Mean_Daily_Flow_m3d)
+  )
+
+grca_wwtp_summary %>%
+  summarise(
+    total_facilities = n(),
+    facilities_with_flow =
+      sum(!is.na(Mean_Daily_Flow_m3d))
+  )
+
+grca_wwtp_tbl <- grca_wwtp_summary %>%
+  select(
+    facility_id,
+    Facility = nom_du_syst_me_system_name,
+    Owner = nom_du_propri_taire_owner_name,
+    Municipality = ville_city,
+    Mean_Daily_Flow_m3d,
+    Annual_Flow_m3
+  ) %>%
+  arrange(desc(Mean_Daily_Flow_m3d))
+
+grca_wwtp_tbl
+
+grca_wwtp_flow_tbl <- grca_wwtp_summary %>%
+  st_drop_geometry() %>%
+  select(
+    facility_id,
+    Facility = nom_du_syst_me_system_name,
+    Owner = nom_du_propri_taire_owner_name,
+    Municipality = ville_city,
+    Mean_Daily_Flow_m3d,
+    Annual_Flow_m3
+  ) %>%
+  arrange(desc(Mean_Daily_Flow_m3d)) %>%
+  mutate(
+    Pct_of_GRCA_Flow =
+      100 * Annual_Flow_m3 /
+      sum(Annual_Flow_m3, na.rm = TRUE),
+
+    Cumulative_Pct =
+      cumsum(Pct_of_GRCA_Flow)
+  ) %>%
+  mutate(
+    across(
+      c(
+        Mean_Daily_Flow_m3d,
+        Annual_Flow_m3,
+        Pct_of_GRCA_Flow,
+        Cumulative_Pct
+      ),
+      round,
+      1
+    )
+  )
+
+grca_wwtp_flow_tbl
+
+grca_wwtp_flow_tbl %>%
+  slice_head(n = 15)
+
+grca_biosolids_targets <- grca_wwtp_flow_tbl %>%
+  filter(Cumulative_Pct <= 90)
+
+grca_biosolids_targets
+```
