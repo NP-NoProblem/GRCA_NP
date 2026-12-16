@@ -13,7 +13,6 @@ execute:
   warning: false
   message: false
 ---
-Testing Git
 
 ## 1. Setup & Libraries
 
@@ -30,7 +29,9 @@ require(tidyr)
 require(viridis)
 require(knitr)
 
-setwd("C:/Users/ChikAle/QGIS")
+if (dir.exists("C:/Users/ChikAle/QGIS")) {
+  setwd("C:/Users/ChikAle/QGIS")
+}
 
 ```
 
@@ -261,8 +262,6 @@ df_subwatersheds |>
   )
 ```
 
-\
-
 ## 5. Spatial Maps: 30-m Grid vs. Subwatershed Loading
 
 ### A. High-Resolution 30-m Barn Hotspots (with Subwatershed Borders)
@@ -427,7 +426,7 @@ for (i in seq_along(tif_paths)) {
     mask(vect(grca_5070))
 }
 
-coltab(aci_grca_stack) <- NULL
+#coltab(aci_grca_stack) <- NULL
 aci_grca_stack <- rast(aligned_list)
 names(aci_grca_stack) <- paste0("ACI_", years)
 
@@ -602,6 +601,7 @@ plot_diverging_balance <- function(sf_data, col_name, plot_title, legend_label) 
 plot_diverging_balance(df_balance_subwat, "Net_N_kgha", "Net Nitrogen (N) Balance", "kg-N/ha/yr")
 plot_diverging_balance(df_balance_subwat, "Net_P_kgha", "Net Phosphorus (P) Balance", "kg-P/ha/yr")
 ```
+
 ### B. Mirrored Supply vs. Crop-Breakdown Demand Chart
 
 ```{r}
@@ -731,235 +731,802 @@ ggplot(plot_df, aes(x = Subwatershed, y = Plot_Val, fill = Category)) +
 ```
 
 ##8. Municipal Wastewater Treatment Plant Inventory (WSER)
-This section identifies wastewater treatment facilities located within the Grand River watershed using the federal Wastewater Systems Effluent Regulations (WSER) inventory. Facilities are spatially intersected with the GRCA watershed boundary and ranked by average annual flow to identify major municipal biosolids sources for subsequent nutrient circularity analyses.
+
+This section extracts municipal wastewater treatment plants (WWTPs) within the Grand River watershed using the Energyscapes biosolids dataset. Annual nitrogen and phosphorus quantities are retained
+alongside their reported or estimated classifications. The inventory represents nutrients generated at WWTP locations, not necessarily nutrients applied to agricultural land within
+the watershed.
 
 ```{r}
-require(sf)
-require(janitor)
-require(readr)
-require(stringr)
+#| label: wwtp-import
 
-# Load WSER facility inventory
-facilities <- read_csv(
-  "Resaeu-Wser-identification.csv",
-  show_col_types = FALSE
-) |>
-  clean_names()
-
-# Standardize encoding
-facilities <- facilities |>
-  mutate(
-    across(
-      where(is.character),
-      ~ iconv(.x,
-              from = "",
-              to = "UTF-8",
-              sub = "")
-    )
-  )
-
-# Ontario facilities only
-ontario_facilities <- facilities |>
-  filter(
-    str_detect(
-      province_anglais_province_english,
-      "Ontario"
-    )
-  )
-
-#| label: wser-spatial
-
-# Inspect names first if needed:
-# names(ontario_facilities)
-
-wser_sf <- ontario_facilities |>
-  st_as_sf(
-    coords = c(
-      "longitude_longitude",
-      "latitude_latitude"
-    ),
-    crs = 4326,
-    remove = FALSE
-  )
-
-# Transform to watershed CRS
-wser_5070 <- st_transform(
-  wser_sf,
-  crs = 5070
+# 8.1 Load Energyscapes dataset
+wwtp_all <- sf::st_read(
+  "EnergyscapesSludge.json",
+  quiet = TRUE
 )
 
-# Facilities within GRCA
-grca_wwtp <- st_intersection(
-  wser_5070,
-  grca_5070
+# Transform to existing watershed CRS (EPSG:5070)
+wwtp_5070 <- sf::st_transform(wwtp_all, 5070)
+
+# Extract facilities within GRCA watershed
+grca_wwtp <- sf::st_filter(
+  wwtp_5070,
+  grca_5070,
+  .predicate = sf::st_intersects
 )
 
-grca_wwtp <- grca_wwtp %>%
-  rename(
-    facility_id =
-      identification_de_linstallation_facility_identification
-  )
-
-#| label: wser-monitoring
-
-monitoring <- read_csv(
-  "Resaeu-Wser-surveillance-monitoring.csv",
-  show_col_types = FALSE
-) |>
-  clean_names()
-
-monitoring <- monitoring |>
-  rename(
-    facility_id = 1
-  )
-
-ontario_facilities <- ontario_facilities |>
-  rename(
-    facility_id = 1
-  )
-
-wser <- monitoring |>
-  left_join(
-    ontario_facilities,
-    by = "facility_id",
-    suffix = c(
-      "_mon",
-      "_fac"
-    )
-  )
-#| label: wser-flows
-
-facility_annual <- wser |>
-  mutate(
-    year = str_extract(
-      p_riode_de_d_claration_reporting_period,
-      "20\\d{2}"
-    ) |>
-      as.integer()
-  ) |>
-  group_by(
-    facility_id,
-    year
-  ) |>
-  summarise(
-    annual_volume_m3 =
-      sum(
-        volume_total_de_l_effluent_rejet_en_m_tre_cube_m3_pour_la_p_riode_de_calcul_de_la_moyenne_total_volume_of_effluent_deposited_in_cubic_metres_m3_for_averaging_period,
-        na.rm = TRUE
-      ),
-
-    mean_daily_flow_m3 =
-      mean(
-        volume_journalier_moyen_de_leffluent_m3_average_daily_effluent_volume_m3_mon,
-        na.rm = TRUE
-      ),
-
-    .groups = "drop"
-  )
-
-#| label: wser-summary
-
-facility_summary <- facility_annual |>
-  group_by(
-    facility_id
-  ) |>
-  summarise(
-    Mean_Daily_Flow_m3d =
-      mean(
-        mean_daily_flow_m3,
-        na.rm = TRUE
-      ),
-
-    Annual_Flow_m3 =
-      mean(
-        annual_volume_m3,
-        na.rm = TRUE
-      ),
-
-    .groups = "drop"
-  )
-
-facilities <- facilities %>%
-  rename(
-    facility_id = 1
-  )
-
-ontario_facilities <- facilities %>%
-  filter(
-    str_detect(
-      province_anglais_province_english,
-      "Ontario"
-    )
-  )
-grca_wwtp_summary <- grca_wwtp |>
-  left_join(
-    facility_summary,
-    by = "facility_id"
-  ) |>
-  st_drop_geometry() |>
-  arrange(
-    desc(Mean_Daily_Flow_m3d)
-  )
-
-grca_wwtp_summary %>%
-  summarise(
-    total_facilities = n(),
-    facilities_with_flow =
-      sum(!is.na(Mean_Daily_Flow_m3d))
-  )
-
-grca_wwtp_tbl <- grca_wwtp_summary %>%
-  select(
-    facility_id,
-    Facility = nom_du_syst_me_system_name,
-    Owner = nom_du_propri_taire_owner_name,
-    Municipality = ville_city,
-    Mean_Daily_Flow_m3d,
-    Annual_Flow_m3
-  ) %>%
-  arrange(desc(Mean_Daily_Flow_m3d))
-
-grca_wwtp_tbl
-
-grca_wwtp_flow_tbl <- grca_wwtp_summary %>%
-  st_drop_geometry() %>%
-  select(
-    facility_id,
-    Facility = nom_du_syst_me_system_name,
-    Owner = nom_du_propri_taire_owner_name,
-    Municipality = ville_city,
-    Mean_Daily_Flow_m3d,
-    Annual_Flow_m3
-  ) %>%
-  arrange(desc(Mean_Daily_Flow_m3d)) %>%
-  mutate(
-    Pct_of_GRCA_Flow =
-      100 * Annual_Flow_m3 /
-      sum(Annual_Flow_m3, na.rm = TRUE),
-
-    Cumulative_Pct =
-      cumsum(Pct_of_GRCA_Flow)
-  ) %>%
-  mutate(
-    across(
-      c(
-        Mean_Daily_Flow_m3d,
-        Annual_Flow_m3,
-        Pct_of_GRCA_Flow,
-        Cumulative_Pct
-      ),
-      round,
-      1
-    )
-  )
-
-grca_wwtp_flow_tbl
-
-grca_wwtp_flow_tbl %>%
-  slice_head(n = 15)
-
-grca_biosolids_targets <- grca_wwtp_flow_tbl %>%
-  filter(Cumulative_Pct <= 90)
-
-grca_biosolids_targets
+# Check facility counts
+cat("Total WWTPs in dataset:", nrow(wwtp_all), "\n")
+cat("WWTPs within GRCA:", nrow(grca_wwtp), "\n")
 ```
+
+### 8.2 Extract Biosolids Nutrient Inventory
+
+```{r}
+#| label: wwtp-nutrient-inventory
+
+# Explicitly identify original Energyscapes fields
+fields <- c(
+  Facility = "Facility Name",
+  City = "City",
+  Dry_Biosolids_t = "Dry Biosolids (metric tons/y)",
+  WWTP_N_t = "Total N  (metric tons/y)",
+  WWTP_P_t = "P biosolid (metric tons/y)",
+  N_Status = "Reported / Estimated Total Nitrogen",
+  P_Status = "Reported/ Estimated P"
+)
+
+# Convert to imported R column naming convention
+imported_fields <- make.names(
+  unname(fields),
+  unique = FALSE
+)
+
+# Verify all required fields exist
+missing_fields <- setdiff(
+  imported_fields,
+  names(grca_wwtp)
+)
+
+if (length(missing_fields) > 0) {
+  stop(
+    "Missing columns: ",
+    paste(missing_fields, collapse = ", ")
+  )
+}
+
+# Create simplified spatial inventory
+grca_wwtp_inventory <- grca_wwtp |>
+  dplyr::select(dplyr::all_of(imported_fields))
+
+# Rename columns to simplified names
+names(grca_wwtp_inventory)[
+  match(imported_fields, names(grca_wwtp_inventory))
+] <- names(fields)
+
+# Standardize reported / estimated classifications
+grca_wwtp_inventory <- grca_wwtp_inventory |>
+  dplyr::mutate(
+    N_Status = dplyr::case_when(
+      grepl("Reported", N_Status, ignore.case = TRUE) ~ "Reported",
+      grepl("Estimated", N_Status, ignore.case = TRUE) ~ "Estimated",
+      TRUE ~ "Unknown"
+    ),
+    P_Status = dplyr::case_when(
+      grepl("Reported", P_Status, ignore.case = TRUE) ~ "Reported",
+      grepl("Estimated", P_Status, ignore.case = TRUE) ~ "Estimated",
+      TRUE ~ "Unknown"
+    )
+  )
+
+# Display facility-level inventory
+grca_wwtp_inventory |>
+  sf::st_drop_geometry() |>
+  dplyr::select(
+    Facility,
+    City,
+    Dry_Biosolids_t,
+    WWTP_N_t,
+    N_Status,
+    WWTP_P_t,
+    P_Status
+  ) |>
+  knitr::kable(
+    digits = 1,
+    caption = "Municipal Biosolids Nutrient Inventory: Grand River Watershed"
+  )
+```
+
+### 8.3 Summary of Reported vs. Estimated Nutrients
+
+```{r}
+#| label: wwtp-nutrient-summary
+
+# Nitrogen summary
+grca_wwtp_inventory |>
+  sf::st_drop_geometry() |>
+  dplyr::group_by(N_Status) |>
+  dplyr::summarise(
+    Facilities = dplyr::n(),
+    Total_N_t = sum(WWTP_N_t, na.rm = TRUE),
+    Missing_N = sum(is.na(WWTP_N_t)),
+    .groups = "drop"
+  ) |>
+  knitr::kable(
+    digits = 1,
+    caption = "Municipal Biosolids Nitrogen: Reported vs. Estimated"
+  )
+
+# Phosphorus summary
+grca_wwtp_inventory |>
+  sf::st_drop_geometry() |>
+  dplyr::group_by(P_Status) |>
+  dplyr::summarise(
+    Facilities = dplyr::n(),
+    Total_P_t = sum(WWTP_P_t, na.rm = TRUE),
+    Missing_P = sum(is.na(WWTP_P_t)),
+    .groups = "drop"
+  ) |>
+  knitr::kable(
+    digits = 1,
+    caption = "Municipal Biosolids Phosphorus: Reported vs. Estimated"
+  )
+```
+
+### 8.4 Spatial Distribution of Municipal WWTPs
+
+```{r}
+#| label: plot-wwtp-locations
+#| fig-width: 8
+#| fig-height: 8
+
+ggplot() +
+
+  # Subwatershed boundaries
+  geom_sf(
+    data = subwat_5070,
+    fill = "grey95",
+    color = "grey75",
+    linewidth = 0.3
+  ) +
+
+  # Major watercourses
+  geom_sf(
+    data = watercourse_major,
+    color = "#2b8cbe",
+    linewidth = 0.3,
+    alpha = 0.7
+  ) +
+
+  # WWTP locations
+  geom_sf(
+    data = grca_wwtp_inventory,
+    color = "#d73027",
+    size = 2.5,
+    alpha = 0.85
+  ) +
+
+  # GRCA watershed boundary
+  geom_sf(
+    data = grca_5070,
+    fill = NA,
+    color = "black",
+    linewidth = 0.8
+  ) +
+
+  labs(
+    title = "Municipal Wastewater Treatment Plants",
+    subtitle = "Grand River Watershed | Energyscapes Dataset",
+    caption = paste(
+      nrow(grca_wwtp_inventory),
+      "WWTP facilities identified within watershed"
+    ),
+    x = NULL,
+    y = NULL
+  ) +
+
+  theme_minimal() +
+
+  theme(
+    panel.grid = element_blank(),
+    axis.text = element_blank(),
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(size = 11)
+  )
+#require(sf)
+# require(janitor)
+# require(readr)
+# require(stringr)
+# 
+# # Load WSER facility inventory
+# facilities <- read_csv(
+#   "Resaeu-Wser-identification.csv",
+#   show_col_types = FALSE
+# ) |>
+#   clean_names()
+# 
+# # Standardize encoding
+# facilities <- facilities |>
+#   mutate(
+#     across(
+#       where(is.character),
+#       ~ iconv(.x,
+#               from = "",
+#               to = "UTF-8",
+#               sub = "")
+#     )
+#   )
+# 
+# # Ontario facilities only
+# ontario_facilities <- facilities |>
+#   filter(
+#     str_detect(
+#       province_anglais_province_english,
+#       "Ontario"
+#     )
+#   )
+# 
+# #| label: wser-spatial
+# 
+# # Inspect names first if needed:
+# # names(ontario_facilities)
+# 
+# wser_sf <- ontario_facilities |>
+#   st_as_sf(
+#     coords = c(
+#       "longitude_longitude",
+#       "latitude_latitude"
+#     ),
+#     crs = 4326,
+#     remove = FALSE
+#   )
+# 
+# # Transform to watershed CRS
+# wser_5070 <- st_transform(
+#   wser_sf,
+#   crs = 5070
+# )
+# 
+# # Facilities within GRCA
+# grca_wwtp <- st_intersection(
+#   wser_5070,
+#   grca_5070
+# )
+# 
+# grca_wwtp <- grca_wwtp %>%
+#   rename(
+#     facility_id =
+#       identification_de_linstallation_facility_identification
+#   )
+# 
+# #| label: wser-monitoring
+# 
+# monitoring <- read_csv(
+#   "Resaeu-Wser-surveillance-monitoring.csv",
+#   show_col_types = FALSE
+# ) |>
+#   clean_names()
+# 
+# monitoring <- monitoring |>
+#   rename(
+#     facility_id = 1
+#   )
+# 
+# ontario_facilities <- ontario_facilities |>
+#   rename(
+#     facility_id = 1
+#   )
+# 
+# wser <- monitoring |>
+#   left_join(
+#     ontario_facilities,
+#     by = "facility_id",
+#     suffix = c(
+#       "_mon",
+#       "_fac"
+#     )
+#   )
+# #| label: wser-flows
+# 
+# facility_annual <- wser |>
+#   mutate(
+#     year = str_extract(
+#       p_riode_de_d_claration_reporting_period,
+#       "20\\d{2}"
+#     ) |>
+#       as.integer()
+#   ) |>
+#   group_by(
+#     facility_id,
+#     year
+#   ) |>
+#   summarise(
+#     annual_volume_m3 =
+#       sum(
+#         volume_total_de_l_effluent_rejet_en_m_tre_cube_m3_pour_la_p_riode_de_calcul_de_la_moyenne_total_volume_of_effluent_deposited_in_cubic_metres_m3_for_averaging_period,
+#         na.rm = TRUE
+#       ),
+# 
+#     mean_daily_flow_m3 =
+#       mean(
+#         volume_journalier_moyen_de_leffluent_m3_average_daily_effluent_volume_m3_mon,
+#         na.rm = TRUE
+#       ),
+# 
+#     .groups = "drop"
+#   )
+# 
+# #| label: wser-summary
+# 
+# facility_summary <- facility_annual |>
+#   group_by(
+#     facility_id
+#   ) |>
+#   summarise(
+#     Mean_Daily_Flow_m3d =
+#       mean(
+#         mean_daily_flow_m3,
+#         na.rm = TRUE
+#       ),
+# 
+#     Annual_Flow_m3 =
+#       mean(
+#         annual_volume_m3,
+#         na.rm = TRUE
+#       ),
+# 
+#     .groups = "drop"
+#   )
+# 
+# facilities <- facilities %>%
+#   rename(
+#     facility_id = 1
+#   )
+# 
+# ontario_facilities <- facilities %>%
+#   filter(
+#     str_detect(
+#       province_anglais_province_english,
+#       "Ontario"
+#     )
+#   )
+# grca_wwtp_summary <- grca_wwtp |>
+#   left_join(
+#     facility_summary,
+#     by = "facility_id"
+#   ) |>
+#   st_drop_geometry() |>
+#   arrange(
+#     desc(Mean_Daily_Flow_m3d)
+#   )
+# 
+# grca_wwtp_summary %>%
+#   summarise(
+#     total_facilities = n(),
+#     facilities_with_flow =
+#       sum(!is.na(Mean_Daily_Flow_m3d))
+#   )
+# 
+# grca_wwtp_tbl <- grca_wwtp_summary %>%
+#   select(
+#     facility_id,
+#     Facility = nom_du_syst_me_system_name,
+#     Owner = nom_du_propri_taire_owner_name,
+#     Municipality = ville_city,
+#     Mean_Daily_Flow_m3d,
+#     Annual_Flow_m3
+#   ) %>%
+#   arrange(desc(Mean_Daily_Flow_m3d))
+# 
+# grca_wwtp_tbl
+# 
+# grca_wwtp_flow_tbl <- grca_wwtp_summary %>%
+#   st_drop_geometry() %>%
+#   select(
+#     facility_id,
+#     Facility = nom_du_syst_me_system_name,
+#     Owner = nom_du_propri_taire_owner_name,
+#     Municipality = ville_city,
+#     Mean_Daily_Flow_m3d,
+#     Annual_Flow_m3
+#   ) %>%
+#   arrange(desc(Mean_Daily_Flow_m3d)) %>%
+#   mutate(
+#     Pct_of_GRCA_Flow =
+#       100 * Annual_Flow_m3 /
+#       sum(Annual_Flow_m3, na.rm = TRUE),
+# 
+#     Cumulative_Pct =
+#       cumsum(Pct_of_GRCA_Flow)
+#   ) %>%
+#   mutate(
+#     across(
+#       c(
+#         Mean_Daily_Flow_m3d,
+#         Annual_Flow_m3,
+#         Pct_of_GRCA_Flow,
+#         Cumulative_Pct
+#       ),
+#       round,
+#       1
+#     )
+#   )
+# 
+# grca_wwtp_flow_tbl
+# 
+# grca_wwtp_flow_tbl %>%
+#   slice_head(n = 15)
+# 
+# grca_biosolids_targets <- grca_wwtp_flow_tbl %>%
+#   filter(Cumulative_Pct <= 90)
+# 
+# grca_biosolids_targets
+```
+## 9. Municipal Biosolids Nutrient Supply by Subwatershed
+
+This section assigns municipal wastewater treatment plants (WWTPs)
+to GRCA major subwatersheds and aggregates their annual nitrogen (N)
+and phosphorus (P) quantities.
+
+Reported and estimated nutrient quantities are retained as separate
+categories and incorporated into the existing mirrored supply-demand
+chart.
+
+Municipal biosolids quantities represent nutrient generation at
+WWTP locations, not necessarily agricultural application within
+the same subwatershed.
+
+### 9.1 Assign WWTPs to Major Subwatersheds
+
+```{r}
+#| label: wwtp-subwatershed-assignment
+
+# Dissolve subcatchments into major subwatersheds
+major_subwat <- subwat_5070 |>
+  dplyr::group_by(Subwatershed) |>
+  dplyr::summarise(.groups = "drop")
+
+# Assign each WWTP to its major subwatershed
+wwtp_subwat <- sf::st_join(
+  grca_wwtp_inventory,
+  major_subwat,
+  join = sf::st_within,
+  left = TRUE
+)
+
+# Check for duplicate spatial assignments
+if (nrow(wwtp_subwat) != nrow(grca_wwtp_inventory)) {
+  stop("WWTP spatial join produced duplicate facility assignments.")
+}
+
+# Check for unassigned facilities
+unassigned_wwtp <- wwtp_subwat |>
+  dplyr::filter(is.na(Subwatershed))
+
+if (nrow(unassigned_wwtp) > 0) {
+  warning(
+    nrow(unassigned_wwtp),
+    " WWTP(s) could not be assigned to a subwatershed."
+  )
+}
+
+# Display facility assignments
+wwtp_subwat |>
+  sf::st_drop_geometry() |>
+  dplyr::select(
+    Facility,
+    City,
+    Subwatershed,
+    WWTP_N_t,
+    N_Status,
+    WWTP_P_t,
+    P_Status
+  ) |>
+  knitr::kable(
+    digits = 1,
+    caption = "Municipal WWTP Assignment to GRCA Subwatersheds"
+  )
+```
+
+### 9.2 Aggregate N and P by Reporting Status
+
+```{r}
+#| label: wwtp-subwatershed-summary
+
+# Convert N and P into long format
+wwtp_nutrients_long <- wwtp_subwat |>
+  sf::st_drop_geometry() |>
+  dplyr::select(
+    Facility,
+    Subwatershed,
+    WWTP_N_t,
+    WWTP_P_t,
+    N_Status,
+    P_Status
+  ) |>
+  tidyr::pivot_longer(
+    cols = c(WWTP_N_t, WWTP_P_t),
+    names_to = "Nutrient",
+    values_to = "Tonnes"
+  ) |>
+  dplyr::mutate(
+    Status = dplyr::if_else(
+      Nutrient == "WWTP_N_t",
+      N_Status,
+      P_Status
+    ),
+    Nutrient = dplyr::recode(
+      Nutrient,
+      "WWTP_N_t" = "N",
+      "WWTP_P_t" = "P"
+    )
+  )
+
+# Aggregate by subwatershed, nutrient and reporting status
+wwtp_subwat_summary <- wwtp_nutrients_long |>
+  dplyr::filter(!is.na(Subwatershed)) |>
+  dplyr::group_by(
+    Subwatershed,
+    Nutrient,
+    Status
+  ) |>
+  dplyr::summarise(
+    Facilities = dplyr::n(),
+    Tonnes = sum(Tonnes, na.rm = TRUE),
+    Missing_Values = sum(is.na(Tonnes)),
+    .groups = "drop"
+  )
+
+# Display aggregated nutrient inventory
+wwtp_subwat_summary |>
+  knitr::kable(
+    digits = 1,
+    caption = paste(
+      "Municipal Biosolids N and P by",
+      "Subwatershed and Reporting Status"
+    )
+  )
+```
+
+### 9.3 Prepare Municipal Biosolids for the Supply-Demand Chart
+
+```{r}
+#| label: wwtp-chart-preparation
+
+# Convert municipal nutrient totals to the same
+# structure used in the Section 7 mirrored chart
+
+df_wwtp_plot <- wwtp_subwat_summary |>
+  dplyr::mutate(
+    Category = dplyr::case_when(
+      Status == "Reported" ~
+        "Municipal Biosolids (Reported)",
+
+      Status == "Estimated" ~
+        "Municipal Biosolids (Estimated)",
+
+      TRUE ~
+        "Municipal Biosolids (Unknown)"
+    ),
+
+    Side = "Supply (Available)",
+
+    # Negative values plot on the left
+    Plot_Val = -Tonnes
+  ) |>
+  dplyr::select(
+    Subwatershed,
+    Category,
+    Nutrient,
+    Tonnes,
+    Side,
+    Plot_Val
+  )
+
+# Inspect chart-ready municipal data
+df_wwtp_plot |>
+  knitr::kable(
+    digits = 1,
+    caption = "Municipal Biosolids Chart Data"
+  )
+```
+
+### 9.4 Combine Municipal Biosolids with Existing Supply and Demand
+
+```{r}
+#| label: combined-nutrient-chart-data
+
+# Preserve original Section 7 chart data
+plot_df_combined <- dplyr::bind_rows(
+
+  plot_df |>
+    dplyr::mutate(
+      Subwatershed = as.character(Subwatershed),
+      Category = as.character(Category)
+    ) |>
+    dplyr::select(
+      Subwatershed,
+      Category,
+      Nutrient,
+      Tonnes,
+      Side,
+      Plot_Val
+    ),
+
+  df_wwtp_plot
+)
+
+# Preserve original subwatershed ordering
+subwat_order <- levels(plot_df$Subwatershed)
+
+# Define expanded category order
+category_order <- c(
+  "Livestock Manure",
+  "Food Waste",
+  "Municipal Biosolids (Reported)",
+  "Municipal Biosolids (Estimated)",
+  "Municipal Biosolids (Unknown)",
+  "Corn",
+  "Soybeans",
+  "Winter Wheat",
+  "Pasture/Forage",
+  "Other Crops (Barley/Oats/Pulses)"
+)
+
+# Apply consistent ordering and labels
+plot_df_combined <- plot_df_combined |>
+  dplyr::mutate(
+    Subwatershed = factor(
+      Subwatershed,
+      levels = subwat_order
+    ),
+
+    Category = factor(
+      Category,
+      levels = category_order
+    ),
+
+    Nutrient_Label = dplyr::if_else(
+      Nutrient == "N",
+      "Nitrogen (N)",
+      "Phosphorus (P)"
+    )
+  )
+
+# Check for unmatched subwatersheds or categories
+if (any(is.na(plot_df_combined$Subwatershed))) {
+  stop("Some subwatersheds do not match Section 7.")
+}
+
+if (any(is.na(plot_df_combined$Category))) {
+  stop("Some chart categories are not defined.")
+}
+```
+
+### 9.5 Combined Organic Nutrient Supply vs. Crop Demand
+
+```{r}
+#| label: plot-combined-nutrient-balance
+#| fig-width: 12
+#| fig-height: 8
+
+# Expanded colour palette
+combined_colors <- c(
+
+  # Existing organic nutrient sources
+  "Livestock Manure" = "#2b5c8f",
+  "Food Waste" = "#e07a5f",
+
+  # Municipal biosolids by reporting status
+  "Municipal Biosolids (Reported)" = "#6a3d9a",
+  "Municipal Biosolids (Estimated)" = "#b39ddb",
+  "Municipal Biosolids (Unknown)" = "#9990a8",
+
+  # Existing crop demand categories
+  "Corn" = "#f2cc8f",
+  "Soybeans" = "#81b29a",
+  "Winter Wheat" = "#d4a373",
+  "Pasture/Forage" = "#588157",
+  "Other Crops (Barley/Oats/Pulses)" = "#adb5bd"
+)
+
+ggplot(
+  plot_df_combined,
+  aes(
+    x = Subwatershed,
+    y = Plot_Val,
+    fill = Category
+  )
+) +
+
+  geom_col(width = 0.72) +
+
+  geom_hline(
+    yintercept = 0,
+    color = "black",
+    linewidth = 0.6
+  ) +
+
+  coord_flip() +
+
+  facet_wrap(
+    ~ Nutrient_Label,
+    scales = "free_x"
+  ) +
+
+  # Display absolute values on both sides of zero
+  scale_y_continuous(
+    labels = function(x) scales::comma(abs(x))
+  ) +
+
+  scale_fill_manual(
+    values = combined_colors,
+    name = NULL,
+    drop = TRUE
+  ) +
+
+  labs(
+    title = paste(
+      "Subwatershed Nutrient Supply",
+      "vs. Agricultural Crop Demand"
+    ),
+
+    subtitle = paste(
+      "Organic Nutrient Generation (Left)",
+      "vs. Crop Demand (Right)"
+    ),
+
+    x = NULL,
+
+    y = "Annual Nutrient Mass (tonnes/year)",
+
+    caption = paste(
+      "Supply includes livestock manure, food waste,",
+      "and municipal biosolids.",
+      "\nMunicipal quantities are classified as",
+      "reported or estimated.",
+      "\nManure, WWTP biosolids and organic generation location does not ",
+      "necessarily represent agricultural application location."
+    )
+  ) +
+
+  theme_minimal(base_size = 11) +
+
+  theme(
+    plot.title = element_text(
+      face = "bold",
+      size = 13
+    ),
+
+    strip.text = element_text(
+      face = "bold",
+      size = 12
+    ),
+
+    legend.position = "bottom",
+
+    panel.grid.minor = element_blank(),
+
+    plot.caption = element_text(
+      size = 9,
+      color = "grey40"
+    )
+  ) +
+
+  guides(
+    fill = guide_legend(nrow = 3)
+  )
+```
+
+### 9.6 Quality Control: Verify Nutrient Aggregation
+
+```{r}
+#| label: wwtp-aggregation-check
+
+# Compare original facility-level nutrient totals
+# against aggregated subwatershed totals
+
+wwtp_qc <- wwtp_nutrients_long |>
+  dplyr::group_by(Nutrient) |>
+  dplyr::summarise(
+ 
